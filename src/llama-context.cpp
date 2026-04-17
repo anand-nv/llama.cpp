@@ -1065,6 +1065,37 @@ void llama_context::set_warmup(bool value) {
     //sched_need_reserve = true;
 }
 
+void llama_context::set_cross_embd(const float * data, int32_t n_embd, int32_t n_enc, int32_t seq_id) {
+    cross.n_embd = n_embd;
+
+    // Remove existing positions owned by this seq_id so repeated calls replace rather than duplicate.
+    if (!cross.seq_ids_enc.empty()) {
+        std::vector<float> new_embd;
+        std::vector<std::set<llama_seq_id>> new_ids;
+        new_embd.reserve(cross.v_embd.size());
+        new_ids .reserve(cross.seq_ids_enc.size());
+        for (size_t j = 0; j < cross.seq_ids_enc.size(); ++j) {
+            auto sset = cross.seq_ids_enc[j];
+            sset.erase((llama_seq_id)seq_id);
+            if (!sset.empty()) {
+                new_ids.push_back(std::move(sset));
+                new_embd.insert(new_embd.end(),
+                    cross.v_embd.data() + (size_t)j * n_embd,
+                    cross.v_embd.data() + (size_t)(j + 1) * n_embd);
+            }
+        }
+        cross.v_embd      = std::move(new_embd);
+        cross.seq_ids_enc = std::move(new_ids);
+    }
+
+    // Append the new encoder positions for this seq_id.
+    cross.v_embd.insert(cross.v_embd.end(), data, data + (size_t)n_enc * n_embd);
+    for (int32_t i = 0; i < n_enc; ++i) {
+        cross.seq_ids_enc.push_back(std::set<llama_seq_id>{(llama_seq_id)seq_id});
+    }
+    cross.n_enc = (int32_t)cross.seq_ids_enc.size();
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -3081,6 +3112,11 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 void llama_set_warmup(llama_context * ctx, bool warmup) {
     ctx->set_warmup(warmup);
+}
+
+void llama_set_cross_embd(llama_context * ctx, const float * data,
+                          int32_t n_embd, int32_t n_enc, int32_t seq_id) {
+    ctx->set_cross_embd(data, n_embd, n_enc, seq_id);
 }
 
 void llama_synchronize(llama_context * ctx) {

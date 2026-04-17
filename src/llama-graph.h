@@ -258,6 +258,25 @@ public:
     const llama_cross * cross;
 };
 
+// Multi-codebook audio embedding input (MagpieTTS decoder).
+// ubatch.token holds n_tokens * n_codebooks pre-offset token IDs in
+// codebook-major order: [cb0_t0..cb0_tN, cb1_t0..cb1_tN, ...].
+// ubatch.embd holds n_embd * n_tokens pre-averaged embeddings (alternative path).
+class llm_graph_input_codebook_ids : public llm_graph_input_i {
+public:
+    llm_graph_input_codebook_ids(int64_t n_embd, int64_t n_codebooks)
+        : n_embd(n_embd), n_codebooks(n_codebooks) {}
+    virtual ~llm_graph_input_codebook_ids() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    ggml_tensor * ids  = nullptr; // I32 [n_tokens * n_codebooks] (codebook-major)
+    ggml_tensor * embd = nullptr; // F32 [n_embd, n_tokens] (pre-averaged path)
+
+    const int64_t n_embd      = 0;
+    const int64_t n_codebooks = 0;
+};
+
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 public:
     llm_graph_input_attn_no_cache(const llama_hparams & hparams, const llama_cparams & cparams) :
@@ -860,6 +879,8 @@ struct llm_graph_context {
     //
 
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+    // multi-codebook variant: averages n_codebooks separate embedding lookups in-graph
+    ggml_tensor * build_inp_codebook_embd(ggml_tensor * tok_embd, int64_t n_codebooks) const;
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;

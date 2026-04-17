@@ -132,6 +132,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LLAMA_EMBED,      "llama-embed"      },
     { LLM_ARCH_MAINCODER,        "maincoder"        },
     { LLM_ARCH_KIMI_LINEAR,      "kimi-linear"      },
+    { LLM_ARCH_MAGPIETTS_DEC,    "magpietts-dec"    },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -196,6 +197,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LOGIT_SCALE,                       "%s.logit_scale"                       },
     { LLM_KV_DECODER_START_TOKEN_ID,            "%s.decoder_start_token_id"            },
     { LLM_KV_DECODER_BLOCK_COUNT,               "%s.decoder_block_count"               },
+    { LLM_KV_CROSS_ATTENTION_HEAD_COUNT,        "%s.cross_attention.head_count"        },
+    { LLM_KV_CROSS_ATTENTION_KEY_LENGTH,        "%s.cross_attention.key_length"        },
+    { LLM_KV_AUDIO_CODEBOOK_SIZE,               "%s.audio_codebook_size"               },
+    { LLM_KV_NUM_AUDIO_CODEBOOKS,               "%s.num_audio_codebooks"               },
     { LLM_KV_ATTN_LOGIT_SOFTCAPPING,            "%s.attn_logit_softcapping"            },
     { LLM_KV_ROUTER_LOGIT_SOFTCAPPING,          "%s.router_logit_softcapping"          },
     { LLM_KV_FINAL_LOGIT_SOFTCAPPING,           "%s.final_logit_softcapping"           },
@@ -463,6 +468,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DEC_CROSS_ATTN_V,                       "dec.blk.%d.cross_attn_v" },
     { LLM_TENSOR_DEC_CROSS_ATTN_OUT,                     "dec.blk.%d.cross_attn_o" },
     { LLM_TENSOR_DEC_CROSS_ATTN_REL_B,                   "dec.blk.%d.cross_attn_rel_b" },
+    { LLM_TENSOR_DEC_CROSS_ATTN_MEM_NORM,                "dec.blk.%d.cross_attn_mem_norm" },
     { LLM_TENSOR_DEC_FFN_NORM,                           "dec.blk.%d.ffn_norm" },
     { LLM_TENSOR_DEC_FFN_GATE,                           "dec.blk.%d.ffn_gate" },
     { LLM_TENSOR_DEC_FFN_DOWN,                           "dec.blk.%d.ffn_down" },
@@ -726,6 +732,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_LAUREL_POST_NORM,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     // this tensor is loaded for T5, but never used
     {LLM_TENSOR_DEC_CROSS_ATTN_REL_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_NONE}},
+    // per-layer LayerNorm for cross-attention encoder memory (MagpieTTS)
+    {LLM_TENSOR_DEC_CROSS_ATTN_MEM_NORM,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_CONV1D,                     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_IM2COL}},
     {LLM_TENSOR_POS_NET_NORM,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_POS_NET_NORM1,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -891,6 +899,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
+        case LLM_ARCH_MAGPIETTS_DEC:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_GRANITE_HYBRID:

@@ -705,6 +705,10 @@ struct llm_build_t5_dec : public llm_graph_context {
     llm_build_t5_dec(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_magpietts_dec : public llm_graph_context {
+    llm_build_magpietts_dec(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_t5_enc : public llm_graph_context {
     llm_build_t5_enc(const llama_model & model, const llm_graph_params & params);
 };

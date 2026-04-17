@@ -217,6 +217,15 @@ struct llama_hparams {
     llama_token dec_start_token_id = LLAMA_TOKEN_NULL;
     uint32_t    dec_n_layer        = 0;
 
+    // cross-attention configuration (e.g. MagpieTTS decoder)
+    // when 0, these are ignored and self-attention params are reused for cross-attention
+    uint32_t n_head_xa        = 0;  // number of cross-attention heads
+    uint32_t n_embd_head_xa   = 0;  // head dimension for cross-attention K/V/Q
+
+    // multi-codebook audio embedding (MagpieTTS)
+    uint32_t num_audio_codebooks  = 0;  // number of parallel codebook embedding tables
+    uint32_t audio_codebook_size  = 0;  // tokens per codebook (stride into concatenated tok_embd)
+
     enum llama_pooling_type      pooling_type            = LLAMA_POOLING_TYPE_NONE;
     enum llama_rope_type         rope_type               = LLAMA_ROPE_TYPE_NONE;
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;

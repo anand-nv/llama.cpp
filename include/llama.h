@@ -987,6 +987,18 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Inject encoder cross-attention embeddings for encoder-decoder models where the
+    // encoder runs separately (e.g. T5 encoder + MagpieTTS decoder).
+    // data:   float[n_embd * n_enc] in row-major order (n_enc rows of n_embd floats)
+    // seq_id: the sequence id that the encoder tokens belong to
+    // Must be called before llama_decode() when the model uses cross-attention.
+    LLAMA_API void llama_set_cross_embd(
+            struct llama_context * ctx,
+            const float          * data,
+            int32_t                n_embd,
+            int32_t                n_enc,
+            int32_t                seq_id);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases

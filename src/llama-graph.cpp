@@ -342,6 +342,16 @@ void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_input_codebook_ids::set_input(const llama_ubatch * ubatch) {
+    if (ids && ubatch->token) {
+        // ubatch->token carries n_tokens * n_codebooks pre-offset IDs
+        ggml_backend_tensor_set(ids, ubatch->token, 0, ggml_nbytes(ids));
+    }
+    if (embd && ubatch->embd) {
+        ggml_backend_tensor_set(embd, ubatch->embd, 0, ggml_nbytes(embd));
+    }
+}
+
 static void print_mask(const float * data, int64_t n_tokens, int64_t n_kv, int64_t n_swa, llama_swa_type swa_type) {
     LLAMA_LOG_DEBUG("%s: === Attention mask ===\n", __func__);
     const char * swa_type_str = "unknown";
@@ -1701,6 +1711,61 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
 
     // make sure the produced embeddings are immediately materialized in the ggml graph
     // ref: https://github.com/ggml-org/llama.cpp/pull/18599
+    ggml_build_forward_expand(gf, cur);
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_codebook_embd(
+        ggml_tensor * tok_embd, int64_t n_codebooks) const {
+    const int64_t n_embd = hparams.n_embd;
+
+    auto inp = std::make_unique<llm_graph_input_codebook_ids>(n_embd, n_codebooks);
+
+    // token IDs for all codebooks, codebook-major layout:
+    // [cb0_t0..cb0_tN-1, cb1_t0..cb1_tN-1, ..., cb{K-1}_t0..cb{K-1}_tN-1]
+    // Caller pre-offsets each ID: codebook c, local token t → c * audio_codebook_size + t
+    inp->ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens * n_codebooks);
+    cb(inp->ids, "inp_codebook_ids", -1);
+    ggml_set_input(inp->ids);
+    res->t_inp_tokens = inp->ids;
+
+    // pre-averaged embedding path (alternative to token lookup)
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+    cb(inp->embd, "inp_embd", -1);
+    ggml_set_input(inp->embd);
+
+    std::array<ggml_tensor *, 2> inps;
+
+    // path 0: sum n_codebooks get_rows lookups and scale by 1/n_codebooks
+    {
+        auto & cur = inps[0];
+        cur = nullptr;
+        for (int64_t c = 0; c < n_codebooks; ++c) {
+            const size_t byte_offset = (size_t)(c * n_tokens) * sizeof(int32_t);
+            ggml_tensor * ids_c = ggml_view_1d(ctx0, inp->ids, n_tokens, byte_offset);
+            ggml_tensor * emb_c = ggml_get_rows(ctx0, tok_embd, ids_c);
+            cur = cur ? ggml_add(ctx0, cur, emb_c) : emb_c;
+        }
+        cur = ggml_scale(ctx0, cur, 1.0f / (float)n_codebooks);
+    }
+
+    // path 1: pre-averaged embeddings passed directly
+    {
+        inps[1] = inp->embd;
+    }
+
+    assert(ggml_are_same_shape (inps[0], inps[1]));
+    assert(ggml_are_same_stride(inps[0], inps[1]));
+
+    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), inps.size(), ubatch.token ? 0 : 1);
+
+    res->t_inp_embd = cur;
+
+    cb(cur, "embd", -1);
+
+    res->add_input(std::move(inp));
+
     ggml_build_forward_expand(gf, cur);
 
     return cur;

@@ -2460,6 +2460,25 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ATTENTION_GROUPNORM_EPS,    hparams.f_norm_group_eps);
                 ml.get_key(LLM_KV_ATTENTION_GROUPNORM_GROUPS, hparams.n_norm_groups);
             } break;
+        case LLM_ARCH_MAGPIETTS_DEC:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+
+                hparams.dec_n_layer = hparams.n_layer;
+                ml.get_key(LLM_KV_DECODER_BLOCK_COUNT, hparams.dec_n_layer, false);
+
+                // cross-attention head config (xa_n_heads=1, xa_d_head=128 for standard MagpieTTS)
+                hparams.n_head_xa      = 1;
+                hparams.n_embd_head_xa = 128;
+                ml.get_key(LLM_KV_CROSS_ATTENTION_HEAD_COUNT, hparams.n_head_xa,      false);
+                ml.get_key(LLM_KV_CROSS_ATTENTION_KEY_LENGTH, hparams.n_embd_head_xa, false);
+
+                // multi-codebook audio embedding (8 tables averaged at runtime)
+                ml.get_key(LLM_KV_NUM_AUDIO_CODEBOOKS,  hparams.num_audio_codebooks,  false);
+                ml.get_key(LLM_KV_AUDIO_CODEBOOK_SIZE,  hparams.audio_codebook_size,  false);
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_BAILINGMOE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -6690,6 +6709,53 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     output   = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {hparams.convnext.n_embd, hparams.n_embd_out()}, 0);
                     output_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "bias"),   {hparams.n_embd_out()}, 0);
                 } break;
+            case LLM_ARCH_MAGPIETTS_DEC:
+                {
+                    const int dec_n_layer = hparams.dec_n_layer;
+
+                    // cross-attention KV embedding size: xa_n_heads * xa_d_head
+                    const int64_t n_embd_xa = (int64_t)hparams.n_head_xa * hparams.n_embd_head_xa;
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    pos_embd = create_tensor(tn(LLM_TENSOR_POS_EMBD,   "weight"), {n_embd, n_ctx_train}, TENSOR_NOT_REQUIRED);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_DEC_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+                    // NeMo final_proj has a bias (output_b); optional so old GGUF files still load
+                    output_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "bias"), {n_vocab}, TENSOR_NOT_REQUIRED);
+
+                    if (dec_n_layer > n_layer) {
+                        layers.resize(dec_n_layer);
+                    }
+
+                    for (int i = 0; i < dec_n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        // self-attention
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_DEC_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.wq = create_tensor(tn(LLM_TENSOR_DEC_ATTN_Q,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_DEC_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_DEC_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_DEC_ATTN_OUT, "weight", i), {n_embd_v_gqa, n_embd}, 0);
+
+                        // cross-attention (query norm + memory norm + separate Q / KV / O projections)
+                        layer.attn_norm_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_NORM,     "weight", i), {n_embd}, 0);
+                        layer.attn_norm_2     = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_MEM_NORM, "weight", i), {n_embd}, 0);
+                        layer.wq_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_Q,   "weight", i), {n_embd,     n_embd_xa}, 0);
+                        layer.wk_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_K,   "weight", i), {n_embd,     n_embd_xa}, 0);
+                        layer.wv_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_V,   "weight", i), {n_embd,     n_embd_xa}, 0);
+                        layer.wo_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_OUT, "weight", i), {n_embd_xa,  n_embd},    0);
+
+                        // feed-forward network (Conv1D with kernel_size=1 ≡ linear, no gate)
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_DEC_FFN_NORM, "weight", i), {n_embd},   0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_DEC_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_DEC_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_BAILINGMOE:
                 {
                     const int64_t n_ff_exp            = hparams.n_ff_exp;
@@ -9134,6 +9200,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_wavtokenizer_dec>(*this, params);
             } break;
+        case LLM_ARCH_MAGPIETTS_DEC:
+            {
+                llm = std::make_unique<llm_build_magpietts_dec>(*this, params);
+            } break;
         case LLM_ARCH_PLM:
             {
                 llm = std::make_unique<llm_build_plm>(*this, params);
@@ -9406,6 +9476,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_MAGPIETTS_DEC:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:

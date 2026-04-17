@@ -105,6 +105,11 @@ struct llama_context {
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
+    // Inject encoder cross-attention embeddings for encoder-decoder models
+    // where the encoder runs as a separate component (e.g. T5 + MagpieTTS decoder).
+    // data: float[n_embd * n_enc], row-major (n_enc rows of n_embd floats)
+    void set_cross_embd(const float * data, int32_t n_embd, int32_t n_enc, int32_t seq_id);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
