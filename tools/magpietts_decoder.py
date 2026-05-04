@@ -60,6 +60,15 @@ c_int    = ctypes.c_int        # enums are 4-byte ints on Linux x86-64
 c_size_t = ctypes.c_size_t
 
 
+class LlamaModelTensorBuftOverride(ctypes.Structure):
+    """Matches struct llama_model_tensor_buft_override in llama.h.
+    Array must be terminated by a sentinel entry with pattern=NULL."""
+    _fields_ = [
+        ("pattern", ctypes.c_char_p),  # glob/substring matched against tensor name
+        ("buft",    c_void_p),         # ggml_backend_buffer_type_t (opaque pointer)
+    ]
+
+
 class LlamaModelParams(ctypes.Structure):
     """Matches struct llama_model_params in llama.h."""
     _fields_ = [
@@ -154,6 +163,19 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
     lib.llama_backend_free.restype  = None
     lib.llama_backend_free.argtypes = []
 
+    # --- backend device enumeration (for tensor_buft_overrides) ---
+    lib.ggml_backend_dev_count.restype  = c_size_t
+    lib.ggml_backend_dev_count.argtypes = []
+
+    lib.ggml_backend_dev_get.restype  = c_void_p
+    lib.ggml_backend_dev_get.argtypes = [c_size_t]
+
+    lib.ggml_backend_dev_name.restype  = ctypes.c_char_p
+    lib.ggml_backend_dev_name.argtypes = [c_void_p]
+
+    lib.ggml_backend_dev_buffer_type.restype  = c_void_p
+    lib.ggml_backend_dev_buffer_type.argtypes = [c_void_p]
+
     # --- default params (returned by value) ---
     lib.llama_model_default_params.restype  = LlamaModelParams
     lib.llama_model_default_params.argtypes = []
@@ -221,6 +243,53 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Tensor buffer-type override helpers
+# ---------------------------------------------------------------------------
+
+def _find_cuda_buft(lib: ctypes.CDLL):
+    """
+    Return the ggml_backend_buffer_type_t for CUDA device 0, or None.
+    Used to build tensor_buft_overrides that pin specific tensors onto GPU,
+    bypassing the CPU_REPACK / CUDA_Host fallback heuristic.
+    """
+    n = lib.ggml_backend_dev_count()
+    for i in range(n):
+        dev  = lib.ggml_backend_dev_get(i)
+        name = lib.ggml_backend_dev_name(dev)
+        if name and b"CUDA" in name:
+            return lib.ggml_backend_dev_buffer_type(dev)
+    return None
+
+
+def _make_cuda_tensor_overrides(lib: ctypes.CDLL):
+    """
+    Build a NULL-terminated LlamaModelTensorBuftOverride array that forces
+    all non-block model tensors onto CUDA.  Without this, token_embd.weight,
+    position_embd.weight, output.weight and output.bias fall back to CPU,
+    inserting backend boundaries in the compute graph and raising graph splits.
+
+    Returns (overrides_array, cuda_buft), or (None, None) if no CUDA device.
+    The returned array must be kept alive for the duration of model loading.
+    """
+    cuda_buft = _find_cuda_buft(lib)
+    if not cuda_buft:
+        return None, None
+    _tensors = [
+        b"token_embd.weight",
+        b"position_embd.weight",
+        b"output.weight",
+        b"output.bias",
+    ]
+    arr = (LlamaModelTensorBuftOverride * (len(_tensors) + 1))()
+    for i, name in enumerate(_tensors):
+        arr[i].pattern = name
+        arr[i].buft    = cuda_buft
+    arr[len(_tensors)].pattern = None  # sentinel — NULL terminates the list
+    arr[len(_tensors)].buft    = 0
+    return arr, cuda_buft
+
+
+# ---------------------------------------------------------------------------
 # High-level Python class
 # ---------------------------------------------------------------------------
 
@@ -258,6 +327,14 @@ class MagpieTTSDecoder:
         # --- load model ---
         mparams = self._lib.llama_model_default_params()
         mparams.n_gpu_layers = n_gpu_layers
+        if n_gpu_layers != 0:
+            # Force token_embd.weight and output.weight onto CUDA so they don't
+            # fall back to CPU (which would cause graph splits = 2).
+            _buft_overrides, _ = _make_cuda_tensor_overrides(self._lib)
+            if _buft_overrides is not None:
+                mparams.tensor_buft_overrides = ctypes.cast(
+                    _buft_overrides, c_void_p
+                )
         self._model = self._lib.llama_model_load_from_file(
             gguf_path.encode(), mparams
         )
@@ -415,6 +492,14 @@ class MagpieTTSDecoderCFG:
 
         mparams = self._lib.llama_model_default_params()
         mparams.n_gpu_layers = n_gpu_layers
+        if n_gpu_layers != 0:
+            # Force token_embd.weight and output.weight onto CUDA so they don't
+            # fall back to CPU (which would cause graph splits = 2).
+            _buft_overrides, _ = _make_cuda_tensor_overrides(self._lib)
+            if _buft_overrides is not None:
+                mparams.tensor_buft_overrides = ctypes.cast(
+                    _buft_overrides, c_void_p
+                )
         self._model = self._lib.llama_model_load_from_file(gguf_path.encode(), mparams)
         if not self._model:
             raise RuntimeError(f"Failed to load model from {gguf_path}")
