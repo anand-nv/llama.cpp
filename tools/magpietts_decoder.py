@@ -193,6 +193,9 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
     lib.llama_model_n_embd.restype  = c_int32
     lib.llama_model_n_embd.argtypes = [c_void_p]
 
+    lib.llama_model_n_ctx_train.restype  = c_int32
+    lib.llama_model_n_ctx_train.argtypes = [c_void_p]
+
     lib.llama_model_get_vocab.restype  = c_void_p
     lib.llama_model_get_vocab.argtypes = [c_void_p]
 
@@ -240,6 +243,29 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
 
     lib.llama_get_logits_ith.restype  = ctypes.POINTER(c_float)
     lib.llama_get_logits_ith.argtypes = [c_void_p, c_int32]
+
+
+# ---------------------------------------------------------------------------
+# Context-length helper (long-form / long utterances)
+# ---------------------------------------------------------------------------
+
+def magpietts_ggml_recommended_n_ctx(
+    enc_and_ctx_prefill_len: int,
+    max_decoder_steps: int,
+    frame_stacking_factor: int,
+    model_ctx_train: int,
+    margin: int = 128,
+) -> int:
+    """
+    Lower bound on llama_context n_ctx for one Magpie decode pass.
+
+    Positions are consumed as: prefill (speaker/context embeds) plus one slot
+    per outer AR iteration (see infer_decoder_ggml: pos = ctx_len + idx).
+    """
+    fsf = max(1, int(frame_stacking_factor))
+    ar_iters = (int(max_decoder_steps) + fsf - 1) // fsf
+    need = int(enc_and_ctx_prefill_len) + ar_iters + int(margin)
+    return max(int(model_ctx_train), need)
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +372,10 @@ class MagpieTTSDecoder:
         vocab        = self._lib.llama_model_get_vocab(self._model)
         self.n_vocab = self._lib.llama_vocab_n_tokens(vocab)
 
+        train_ctx = int(self._lib.llama_model_n_ctx_train(self._model))
+        if n_ctx < train_ctx:
+            n_ctx = train_ctx
+
         # --- create context ---
         cparams = self._lib.llama_context_default_params()
         cparams.n_ctx           = n_ctx
@@ -368,10 +398,15 @@ class MagpieTTSDecoder:
         self._batch.logits[0]   = 1   # request logits for this token
 
         self._closed = False
+        self.n_ctx = int(n_ctx)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def model_ctx_train(self) -> int:
+        """context_length from GGUF (same as llama_model_n_ctx_train)."""
+        return int(self._lib.llama_model_n_ctx_train(self._model))
 
     def set_encoder(self, enc_embd: np.ndarray, seq_id: int = 0) -> None:
         """
@@ -508,6 +543,10 @@ class MagpieTTSDecoderCFG:
         vocab        = self._lib.llama_model_get_vocab(self._model)
         self.n_vocab = self._lib.llama_vocab_n_tokens(vocab)
 
+        train_ctx = int(self._lib.llama_model_n_ctx_train(self._model))
+        if n_ctx < train_ctx:
+            n_ctx = train_ctx
+
         cparams = self._lib.llama_context_default_params()
         cparams.n_ctx           = n_ctx      # pool shared by seq 0 and seq 1
         cparams.n_batch         = 2
@@ -543,10 +582,14 @@ class MagpieTTSDecoderCFG:
         self._embd_base  = ctypes.cast(self._batch.embd, ctypes.c_void_p).value
 
         self._closed = False
+        self.n_ctx = int(n_ctx)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def model_ctx_train(self) -> int:
+        return int(self._lib.llama_model_n_ctx_train(self._model))
 
     def set_encoder_pair(
         self,

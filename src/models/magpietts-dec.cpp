@@ -35,6 +35,13 @@
 //   NeMo: nemo/collections/tts/modules/ffn_modules.py       (PositionwiseConvFF)
 //   NeMo: nemo/collections/tts/models/magpietts.py          (MagpieTTSModel)
 //   TRT-LLM: tensorrt_llm/models/t5tts/model.py             (T5TTSDecoderLayer)
+//
+// Long-form speech (NeMo): orchestrated outside this graph via chunked text,
+// sliding-window encoder inputs, optional attention priors, and chunk/full EOS
+// rules (generate_long_form_speech).  GGML mirrors only the decoder forward;
+// callers must size llama_context (n_ctx) for prefill length plus AR steps and
+// optionally reset KV between chunks — see tools/magpietts_decoder.py and
+// tools/magpie_nemo_ggml_infer.py (infer_longform_ggml).
 
 llm_build_magpietts_dec::llm_build_magpietts_dec(const llama_model & model, const llm_graph_params & params)
         : llm_graph_context(params) {

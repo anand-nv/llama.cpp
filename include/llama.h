@@ -992,6 +992,8 @@ extern "C" {
     // data:   float[n_embd * n_enc] in row-major order (n_enc rows of n_embd floats)
     // seq_id: the sequence id that the encoder tokens belong to
     // Must be called before llama_decode() when the model uses cross-attention.
+    // For long-form Magpie runs, size the llama_context (n_ctx) for encoder rows plus
+    // embedded prompt/context prefill and every decoder step — see magpietts_ggml_recommended_n_ctx() in tools/magpietts_decoder.py.
     LLAMA_API void llama_set_cross_embd(
             struct llama_context * ctx,
             const float          * data,

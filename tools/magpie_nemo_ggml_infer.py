@@ -1,5 +1,5 @@
-import argparse, contextlib, time, sys, os
-from typing import Dict, List, Optional, Tuple
+import argparse, contextlib, copy, time, sys, os
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 
@@ -7,7 +7,11 @@ import torch
 _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
-from magpietts_decoder import MagpieTTSDecoder, MagpieTTSDecoderCFG
+from magpietts_decoder import (
+    MagpieTTSDecoder,
+    MagpieTTSDecoderCFG,
+    magpietts_ggml_recommended_n_ctx,
+)
 from nemo.collections.tts.parts.utils.helpers import get_mask_from_lengths
 
 # NeMo utilities (imported lazily in main so the file is importable without NeMo)
@@ -374,6 +378,50 @@ def infer_decoder(
         torch.cuda.empty_cache()
 
 
+def prepare_ggml_tensors_from_longform_chunk(
+    model,
+    chunk_state,
+    batch: Dict[str, Any],
+    beginning_of_text: bool,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Build (encoder memory, speaker/context prefill) for one long-form chunk using
+    NeMo sliding-window text history — same prep as MagpieTTSModel.generate_long_form_speech
+    before the inner decode loop (prepare_context_tensors + history splice).
+    """
+    batch_work: Dict[str, Any] = {}
+    for k, v in batch.items():
+        if torch.is_tensor(v):
+            batch_work[k] = v.clone()
+        else:
+            batch_work[k] = copy.deepcopy(v)
+
+    current_chunk_len = batch_work["text_lens"].clone()
+    batch_size = batch_work["text"].size(0)
+    batch_prepared, max_text_len = model._prepare_longform_text_tensors(
+        chunk_state, batch_work, current_chunk_len, beginning_of_text, device
+    )
+    context_tensors = model.prepare_context_tensors(batch_prepared)
+    model._update_context_from_history(
+        chunk_state,
+        context_tensors,
+        current_chunk_len,
+        max_text_len,
+        beginning_of_text,
+        batch_prepared["text_lens"],
+        batch_size,
+    )
+    enc = context_tensors.cond
+    add = context_tensors.additional_decoder_input
+    enc0 = enc[0].contiguous()
+    if add is not None:
+        ctx0 = add[0].contiguous()
+    else:
+        ctx0 = torch.zeros(0, enc0.shape[-1], device=enc0.device, dtype=enc0.dtype)
+    return enc0, ctx0
+
+
 def infer_decoder_ggml(
     model,
     ggml_dec_cfg:     MagpieTTSDecoderCFG,
@@ -394,6 +442,10 @@ def infer_decoder_ggml(
 
     Attention-prior tracking is omitted because GGML does not expose
     intermediate cross-attention scores.
+
+    When ``end_of_text`` is False (more text will follow), EOS still ends the
+    current chunk, matching NeMo ``_check_eos_and_update_state`` chunk-boundary
+    behaviour; final chunk should use ``end_of_text=True``.
 
     Returns
     -------
@@ -493,14 +545,19 @@ def infer_decoder_ggml(
             audio_codes_input = torch.cat([audio_codes_input, audio_codes_next], dim=-1)
             audio_codes_lens  = audio_codes_lens + 1
 
-            # EOS detection
+            # EOS: full utterance end when end_of_text; else chunk boundary (NeMo long-form)
+            chunk_boundary_hit = False
             for item_idx in range(all_codes_next_argmax.size(0)):
                 if item_idx not in end_indices:
                     eos_argmax = (all_codes_next_argmax[item_idx] == model.audio_eos_id).any().item()
-                    eos_sample = (audio_codes_next[item_idx]      == model.audio_eos_id).any().item()
-                    if (eos_argmax or eos_sample) and end_of_text:
-                        print(f"End detected for item {item_idx} at timestep {idx}")
-                        end_indices[item_idx] = idx
+                    eos_sample = (audio_codes_next[item_idx] == model.audio_eos_id).any().item()
+                    if eos_argmax or eos_sample:
+                        if end_of_text:
+                            print(f"End detected for item {item_idx} at timestep {idx}")
+                            end_indices[item_idx] = idx
+                        else:
+                            chunk_boundary_hit = True
+                            print(f"Chunk EOS (boundary) for item {item_idx} at timestep {idx}")
 
             # Track finished counter (same logic as infer_decoder)
             for key in finished_texts_counter:
@@ -510,9 +567,101 @@ def infer_decoder_ggml(
 
             if len(end_indices) == encoder_out.size(0):
                 break
+            if chunk_boundary_hit and not end_of_text:
+                break
 
         torch.cuda.empty_cache()
         return audio_codes_input, audio_codes_lens
+
+
+def infer_longform_ggml(
+    model,
+    ggml_dec_cfg: MagpieTTSDecoderCFG,
+    batches: List[Dict[str, Any]],
+    *,
+    use_cfg: bool = True,
+    cfg_scale: float = 2.5,
+    topk: int = 80,
+    temperature: float = 0.6,
+    max_decoder_steps: int = 50000,
+    stitch_segments: bool = True,
+) -> Union[
+    Tuple[torch.Tensor, torch.Tensor],
+    Tuple[List[torch.Tensor], List[torch.Tensor]],
+]:
+    """
+    Long-form Magpie TTS using NeMo chunk state (sliding text window + context
+    carry-over) and the GGML decoder for each chunk.
+
+    Pass one batch dict per text chunk (same keys as ``prepare_context_tensors`` —
+    e.g. ``text``, ``text_lens``, ``speaker_indices``, context-audio fields). The
+    first chunk uses ``beginning_of_text=True`` internally; the last uses
+    ``end_of_text=True`` for EOS.
+
+    GGML cannot apply NeMo's dynamic attention priors; chunk boundaries rely on
+    EOS (or ``max_decoder_steps``). Size the context with
+    ``magpietts_ggml_recommended_n_ctx`` before creating ``MagpieTTSDecoderCFG``.
+
+    Parameters
+    ----------
+    stitch_segments
+        If True (default), concatenate chunk outputs and drop duplicate per-chunk
+        BOS frames (``frame_stacking_factor``) from chunks after the first.
+    """
+    if not batches:
+        raise ValueError("batches must be non-empty")
+
+    batch_size = batches[0]["text"].size(0)
+    chunk_state = model.create_longform_chunk_state(batch_size=batch_size)
+    device = batches[0]["text"].device
+    fsf = model.frame_stacking_factor
+    train_ctx = ggml_dec_cfg.model_ctx_train()
+
+    segments: List[torch.Tensor] = []
+    seg_lens: List[torch.Tensor] = []
+
+    for i, batch_template in enumerate(batches):
+        beginning = i == 0
+        eot = i == len(batches) - 1
+        enc0, ctx0 = prepare_ggml_tensors_from_longform_chunk(
+            model, chunk_state, batch_template, beginning, device
+        )
+        prefill = int(enc0.shape[0]) + int(ctx0.shape[0])
+        need_ctx = magpietts_ggml_recommended_n_ctx(
+            prefill, max_decoder_steps, fsf, train_ctx
+        )
+        if need_ctx > ggml_dec_cfg.n_ctx:
+            raise ValueError(
+                f"GGML n_ctx={ggml_dec_cfg.n_ctx} is too small for this chunk "
+                f"(prefill≈{prefill}, max_decoder_steps={max_decoder_steps}); "
+                f"use at least n_ctx={need_ctx} when constructing MagpieTTSDecoderCFG."
+            )
+
+        codes, lens = infer_decoder_ggml(
+            model=model,
+            ggml_dec_cfg=ggml_dec_cfg,
+            encoder_out=enc0,
+            context_features=ctx0,
+            end_of_text=eot,
+            use_cfg=use_cfg,
+            cfg_scale=cfg_scale,
+            topk=topk,
+            temperature=temperature,
+            max_decoder_steps=max_decoder_steps,
+        )
+        if stitch_segments and i > 0:
+            codes = codes[:, :, fsf:]
+        segments.append(codes)
+        seg_lens.append(lens)
+
+        ggml_dec_cfg.reset_kv_cache()
+
+    if stitch_segments:
+        full = torch.cat(segments, dim=-1)
+        full_lens = torch.tensor([full.shape[-1]], device=full.device, dtype=torch.long)
+        return full, full_lens
+
+    return segments, seg_lens
 
 
 def main():
